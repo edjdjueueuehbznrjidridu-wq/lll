@@ -1,4 +1,4 @@
-name: KELVO Exchange 8.9.2 Android APK
+name: KELVO Exchange 8.9.2 Android APK - Chaquopy Runtime Fix
 
 on:
   workflow_dispatch:
@@ -29,39 +29,34 @@ jobs:
 
           if [[ ! -f "$ZIP_FILE" ]]; then
             echo "::error::Missing $ZIP_FILE in the repository root."
-            echo "Upload the complete project ZIP to the root of repository lll."
             exit 1
           fi
 
           mkdir -p "$RUNNER_TEMP/kelvo_source"
           unzip -q "$ZIP_FILE" -d "$RUNNER_TEMP/kelvo_source"
-
           SOURCE="$RUNNER_TEMP/kelvo_source"
+
           REQUIRED_FILES=(
             "android/build.gradle"
             "android/app/build.gradle"
             "android/settings.gradle"
             "android/app/src/main/AndroidManifest.xml"
             "android/app/src/main/java/org/kalvo/lab/kalvomax/MainActivity.kt"
+            "android/app/src/main/java/org/kalvo/lab/kalvomax/KalvoPythonRuntime.kt"
             "tests/test_89_release.py"
             "VERSION.txt"
           )
 
           for file in "${REQUIRED_FILES[@]}"; do
             if [[ ! -f "$SOURCE/$file" ]]; then
-              echo "::error::The uploaded ZIP does not contain expected file: $file"
-              echo "ZIP contents (first 100 files):"
-              find "$SOURCE" -maxdepth 6 -type f | sort | head -100 || true
+              echo "::error::The uploaded ZIP is missing required file: $file"
+              echo "ZIP contents (first 120 files):"
+              find "$SOURCE" -maxdepth 7 -type f | sort | head -120 || true
               exit 1
             fi
           done
 
-          # Keep the workflow committed in the repository; copy only project files.
           rsync -a --exclude='.git' --exclude='.github' "$SOURCE/" "$GITHUB_WORKSPACE/"
-
-          test -f android/app/build.gradle
-          test -f android/settings.gradle
-          test -f tests/test_89_release.py
           test -f .github/workflows/build-apk.yml
 
       - name: Align Android dependencies with compile SDK 36
@@ -82,19 +77,72 @@ jobs:
 
           for old, new in replacements.items():
               count = source.count(old)
-              if count != 1:
+              if count == 1:
+                  source = source.replace(old, new)
+              elif count == 0 and new in source:
+                  pass
+              else:
                   raise SystemExit(
-                      f'Expected exactly one occurrence of {old!r}, found {count}. '
-                      'The uploaded project ZIP may have changed; refusing an unsafe patch.'
+                      f'Expected one {old!r} or an already-patched {new!r}; found {count}. '
+                      'Stopping rather than editing an unexpected project.'
                   )
-              source = source.replace(old, new)
 
           if 'compileSdk 36' not in source:
               raise SystemExit('Expected compileSdk 36 in android/app/build.gradle.')
 
           path.write_text(source, encoding='utf-8')
-          print('Pinned AndroidX Core KTX to 1.17.0 and OkHttp Android to 5.3.2.')
-          print('Kept the existing AGP 8.13.2 / Gradle 8.13 / compileSdk 36 toolchain.')
+          print('AndroidX Core KTX and OkHttp versions are compatible with compileSdk 36.')
+          PY
+
+      - name: Add explicit Chaquopy Java API dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import re
+
+          app_gradle = Path('android/app/build.gradle')
+          app_text = app_gradle.read_text(encoding='utf-8')
+
+          # Read the Chaquopy plugin version from the project, if it is declared
+          # using either the legacy classpath or the plugins DSL.
+          candidates = [
+              Path('android/build.gradle'),
+              Path('android/settings.gradle'),
+              app_gradle,
+          ]
+          project_text = '\n'.join(
+              p.read_text(encoding='utf-8') for p in candidates if p.exists()
+          )
+          patterns = [
+              r'com\.chaquo\.python:gradle:([0-9]+\.[0-9]+\.[0-9]+)',
+              r'id\s*\(?\s*[\'\"]com\.chaquo\.python[\'\"]\s*\)?\s*version\s*[\'\"]([0-9]+\.[0-9]+\.[0-9]+)',
+              r'[\'\"]com\.chaquo\.python[\'\"]\s+version\s+[\'\"]([0-9]+\.[0-9]+\.[0-9]+)',
+          ]
+          versions = sorted({
+              version
+              for pattern in patterns
+              for version in re.findall(pattern, project_text)
+          })
+
+          if len(versions) > 1:
+              raise SystemExit(f'Conflicting Chaquopy plugin versions found: {versions}')
+          chaquopy_version = versions[0] if versions else '16.1.0'
+          coordinate = f'com.chaquo.python.runtime:chaquopy_java:{chaquopy_version}'
+
+          if coordinate not in app_text:
+              match = re.search(r'(?m)^([ \t]*)dependencies\s*\{', app_text)
+              if match:
+                  indent = match.group(1) + '    '
+                  insertion = f'\n{indent}implementation "{coordinate}"\n'
+                  app_text = app_text[:match.end()] + insertion + app_text[match.end():]
+              else:
+                  app_text += f'\n\ndependencies {{\n    implementation "{coordinate}"\n}}\n'
+              app_gradle.write_text(app_text, encoding='utf-8')
+
+          print(f'Chaquopy Java API dependency ensured: {coordinate}')
+          print('This supplies the AndroidPlatform type to the Kotlin compile classpath.')
           PY
 
       - name: Set up Java 17
@@ -166,8 +214,9 @@ jobs:
           assert "versionName '8.9.2'" in gradle
           assert 'versionCode 80902' in gradle
           assert 'compileSdk 36' in gradle
-          assert "androidx.core:core-ktx:1.17.0" in gradle
-          assert "okhttp:5.3.2" in gradle
+          assert 'androidx.core:core-ktx:1.17.0' in gradle
+          assert 'okhttp:5.3.2' in gradle
+          assert 'com.chaquo.python.runtime:chaquopy_java:' in gradle
           assert 'APP_VERSION = "8.9.2"' in activity
 
           from kalvo_extensions.nestapi_ai import MODEL_IDS
@@ -176,6 +225,14 @@ jobs:
 
           print('KELVO 8.9.2 source and Android configuration validated.')
           PY
+
+      - name: Verify Chaquopy Java API is in debug compile classpath
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon -p android :app:dependencyInsight \
+            --dependency chaquopy_java \
+            --configuration debugCompileClasspath
 
       - name: Build ARM64 debug APK
         run: gradle --no-daemon --stacktrace -p android clean :app:assembleDebug
