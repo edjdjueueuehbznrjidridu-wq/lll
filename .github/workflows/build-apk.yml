@@ -38,6 +38,7 @@ jobs:
 
           SOURCE="$RUNNER_TEMP/kelvo_source"
           REQUIRED_FILES=(
+            "android/build.gradle"
             "android/app/build.gradle"
             "android/settings.gradle"
             "android/app/src/main/AndroidManifest.xml"
@@ -50,18 +51,51 @@ jobs:
             if [[ ! -f "$SOURCE/$file" ]]; then
               echo "::error::The uploaded ZIP does not contain expected file: $file"
               echo "ZIP contents (first 100 files):"
-              find "$SOURCE" -maxdepth 5 -type f | sort | head -100 || true
+              find "$SOURCE" -maxdepth 6 -type f | sort | head -100 || true
               exit 1
             fi
           done
 
-          # Keep the workflow uploaded to the repository; replace only project source files.
+          # Keep the workflow committed in the repository; copy only project files.
           rsync -a --exclude='.git' --exclude='.github' "$SOURCE/" "$GITHUB_WORKSPACE/"
 
           test -f android/app/build.gradle
           test -f android/settings.gradle
           test -f tests/test_89_release.py
           test -f .github/workflows/build-apk.yml
+
+      - name: Align Android dependencies with compile SDK 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path('android/app/build.gradle')
+          source = path.read_text(encoding='utf-8')
+          replacements = {
+              "implementation 'androidx.core:core-ktx:1.19.1'":
+                  "implementation 'androidx.core:core-ktx:1.17.0'",
+              "implementation 'com.squareup.okhttp3:okhttp:5.5.1'":
+                  "implementation 'com.squareup.okhttp3:okhttp:5.3.2'",
+          }
+
+          for old, new in replacements.items():
+              count = source.count(old)
+              if count != 1:
+                  raise SystemExit(
+                      f'Expected exactly one occurrence of {old!r}, found {count}. '
+                      'The uploaded project ZIP may have changed; refusing an unsafe patch.'
+                  )
+              source = source.replace(old, new)
+
+          if 'compileSdk 36' not in source:
+              raise SystemExit('Expected compileSdk 36 in android/app/build.gradle.')
+
+          path.write_text(source, encoding='utf-8')
+          print('Pinned AndroidX Core KTX to 1.17.0 and OkHttp Android to 5.3.2.')
+          print('Kept the existing AGP 8.13.2 / Gradle 8.13 / compileSdk 36 toolchain.')
+          PY
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -74,7 +108,6 @@ jobs:
         with:
           python-version: '3.13'
 
-      # v4 no longer requests Google's retired "tools" SDK package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4.0.4
         with:
@@ -85,6 +118,7 @@ jobs:
         run: |
           set -euo pipefail
           sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0|platform-tools'
 
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v6
@@ -131,6 +165,9 @@ jobs:
           activity = (root / 'android/app/src/main/java/org/kalvo/lab/kalvomax/MainActivity.kt').read_text(encoding='utf-8')
           assert "versionName '8.9.2'" in gradle
           assert 'versionCode 80902' in gradle
+          assert 'compileSdk 36' in gradle
+          assert "androidx.core:core-ktx:1.17.0" in gradle
+          assert "okhttp:5.3.2" in gradle
           assert 'APP_VERSION = "8.9.2"' in activity
 
           from kalvo_extensions.nestapi_ai import MODEL_IDS
